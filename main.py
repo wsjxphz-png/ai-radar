@@ -14,6 +14,7 @@ AI 创作者机会雷达
 import os, sys, re, json, time, hashlib, argparse
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 import feedparser
@@ -173,6 +174,117 @@ def _parse(entry, task: Dict) -> Optional[Dict]:
     raw_id = entry.get("id") or link or title + str(pub_date)
     uid = hashlib.md5(raw_id.encode()).hexdigest()[:12]
     return {"id": uid, "source_name": task["source_name"], "platform": task["platform"], "category": task.get("category","other"), "title": title[:200] if title else "(无标题)", "description": desc[:2000] if desc else "", "url": link, "pub_date": pub_date.isoformat(), "pub_date_display": pub_date.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M")}
+
+
+# ============================================================
+# 搜索型信息源（主动挖掘）：HN Algolia 搜索 + GitHub 搜索
+# 不只等白名单账号/订阅更新——用关键词主动搜时间窗内的新内容
+# ============================================================
+
+HN_SEARCH_QUERIES = ["AI", "LLM", "AI agent", "Claude", "OpenAI"]
+GITHUB_SEARCH_QUERIES = ["AI", "LLM", "AI agent"]
+SEARCH_MAX_ITEMS = 8  # 每个搜索源最多进主报告的条数（控制主 AI 输入体积）
+
+
+def fetch_hn_search(lookback_hours: int = 24) -> List[Dict]:
+    """HN Algolia 关键词搜索：订阅 RSS 之外的新讨论（按热度取前 N 条）。"""
+    results, seen = [], set()
+    log("\n🔎 HN 搜索发现...")
+    cutoff_ts = int((datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).timestamp())
+    for q in HN_SEARCH_QUERIES:
+        url = ("https://hn.algolia.com/api/v1/search_by_date"
+               f"?query={quote(q)}&tags=story&hitsPerPage=25"
+               f"&numericFilters=created_at_i%3E{cutoff_ts},points%3E20")
+        try:
+            resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+            if resp.status_code != 200:
+                log(f"   ⚠️ HN搜索[{q}] HTTP {resp.status_code}")
+                continue
+            hits = resp.json().get("hits") or []
+        except Exception as e:
+            log(f"   ⚠️ HN搜索[{q}] 异常: {str(e)[:60]}")
+            continue
+        for h in hits:
+            oid = str(h.get("objectID") or "")
+            if not oid or oid in seen:
+                continue
+            title = (h.get("title") or "").strip()
+            if not title:
+                continue
+            link = (h.get("url") or f"https://news.ycombinator.com/item?id={oid}").strip()
+            seen.add(oid)
+            seen.add(link)
+            try:
+                dt = datetime.fromtimestamp(h.get("created_at_i") or 0, tz=timezone.utc)
+            except Exception:
+                continue
+            desc = h.get("story_text") or title
+            desc = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(desc))).strip()
+            results.append({
+                "id": hashlib.md5(oid.encode()).hexdigest()[:12],
+                "source_name": "HN 搜索", "platform": "hn_search", "category": "ai-startup",
+                "title": f"{title}（HN {h.get('points', 0)}分/{h.get('num_comments', 0)}评论）"[:200],
+                "description": desc[:1000],
+                "url": link,
+                "pub_date": dt.isoformat(),
+                "pub_date_display": dt.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M"),
+                "likes": h.get("points", 0) or 0, "retweets": 0, "bookmarks": 0,
+            })
+        log(f"   HN搜索[{q}] → 累计 {len(results)}条")
+        time.sleep(0.4)
+    results.sort(key=lambda it: it.get("likes", 0), reverse=True)
+    results = results[:SEARCH_MAX_ITEMS]
+    log(f"   HN搜索 → {len(results)}条（上限 {SEARCH_MAX_ITEMS}）")
+    return results
+
+
+def fetch_github_search(lookback_hours: int = 24) -> List[Dict]:
+    """GitHub 搜索：时间窗内新创建、有热度的 AI 项目（新工具发现）。"""
+    results, seen = [], set()
+    since = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).strftime("%Y-%m-%d")
+    log("\n🔎 GitHub 搜索发现...")
+    for q in GITHUB_SEARCH_QUERIES:
+        query = f"{q} created:>{since} stars:>20"
+        url = (f"https://api.github.com/search/repositories?q={quote(query)}"
+               f"&sort=stars&order=desc&per_page=10")
+        try:
+            resp = requests.get(url, headers={
+                "Accept": "application/vnd.github+json", "User-Agent": "AI-Radar/1.0",
+            }, timeout=REQUEST_TIMEOUT)
+            if resp.status_code != 200:
+                log(f"   ⚠️ GitHub搜索[{q}] HTTP {resp.status_code}")
+                continue
+            items = resp.json().get("items") or []
+        except Exception as e:
+            log(f"   ⚠️ GitHub搜索[{q}] 异常: {str(e)[:60]}")
+            continue
+        for r in items:
+            full = (r.get("full_name") or "").strip()
+            if not full or full in seen:
+                continue
+            seen.add(full)
+            try:
+                dt = datetime.strptime(r.get("created_at", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except Exception:
+                dt = datetime.now(timezone.utc)
+            desc = (r.get("description") or "").strip()
+            stars = r.get("stargazers_count", 0) or 0
+            results.append({
+                "id": hashlib.md5(full.encode()).hexdigest()[:12],
+                "source_name": "GitHub 搜索", "platform": "github_search", "category": "ai-startup",
+                "title": f"{full}（GitHub {stars}★）"[:200],
+                "description": f"{desc} | 语言: {r.get('language') or '?'} | 创建: {r.get('created_at','')}"[:1000],
+                "url": r.get("html_url", ""),
+                "pub_date": dt.isoformat(),
+                "pub_date_display": dt.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M"),
+                "likes": stars, "retweets": 0, "bookmarks": 0,
+            })
+        log(f"   GitHub搜索[{q}] → 累计 {len(results)}条")
+        time.sleep(0.8)
+    results.sort(key=lambda it: it.get("likes", 0), reverse=True)
+    results = results[:SEARCH_MAX_ITEMS]
+    log(f"   GitHub搜索 → {len(results)}条（上限 {SEARCH_MAX_ITEMS}）")
+    return results
 
 
 # Twitter/X GraphQL API 配置
@@ -1245,6 +1357,13 @@ def main():
     log(f"📋 {len(tasks)} 个 RSS 抓取任务 + {len(twitter_sources)} 个 Twitter 源")
 
     all_items = fetch_all(tasks)
+
+    # 搜索型源：关键词主动挖掘（HN / GitHub），与白名单订阅互补
+    for _fn, _name in ((fetch_hn_search, "HN搜索"), (fetch_github_search, "GitHub搜索")):
+        try:
+            all_items.extend(_fn(lookback_hours))
+        except Exception as e:
+            log(f"⚠️ {_name}异常（不影响其余流程）: {str(e)[:100]}")
 
     # 抓取 Twitter：白名单账号时间线 + X 搜索发现（热点/研究/创作关键词，中英文各一组）
     tw_session = _twitter_session(os.environ.get("TWITTER_COOKIES", ""))
