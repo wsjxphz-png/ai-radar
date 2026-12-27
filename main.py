@@ -566,16 +566,30 @@ def _search_timeline(session: requests.Session, query: str, count: int = 30) -> 
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
-                    content = entry.get("content") or {}
+                    entry_id = str(entry.get("entryId") or "")
+                    if "content" in entry:
+                        content = entry.get("content")
+                    elif isinstance(entry.get("item"), dict):
+                        content = entry.get("item")
+                    else:
+                        continue
                     if not isinstance(content, dict):
                         continue
-                    tr = (((content.get("itemContent") or {}).get("tweet_results") or {}).get("result"))
+                    ic = content.get("itemContent") if isinstance(content.get("itemContent"), dict) else {}
+                    # 广告位：promotedMetadata 在 itemContent 上（不在 tweet result 上）
+                    if entry_id.startswith("promoted") or "promotedMetadata" in ic:
+                        continue
+                    tr = ((ic.get("tweet_results") or {}).get("result"))
                     if tr:
                         tweets.append(tr)
                     for nested in (content.get("items") or []):
                         if not isinstance(nested, dict):
                             continue
-                        ntr = ((((nested.get("item") or {}).get("itemContent")) or {}).get("tweet_results") or {}).get("result")
+                        item_obj = nested.get("item") if isinstance(nested.get("item"), dict) else {}
+                        nic = item_obj.get("itemContent") if isinstance(item_obj.get("itemContent"), dict) else {}
+                        if "promotedMetadata" in nic or str(nested.get("entryId") or "").startswith("promoted"):
+                            continue
+                        ntr = ((nic.get("tweet_results") or {}).get("result"))
                         if ntr:
                             tweets.append(ntr)
             return tweets, 200
