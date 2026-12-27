@@ -635,6 +635,11 @@ X_RADAR_PROMPT = f"""你是「AI 创作者参谋部」的推特情报分析员�
 - 不抄袭原帖措辞，用自己的角度重写；不要营销腔、标题党，emoji 最多 3 个；
 - 其他字段：id、format（热点解读/干货清单/观点）、angle（一句话选题角度）、source_links（引用的原帖链接数组）、why_it_works（一句话说明传播点）。
 
+## 精简要求（硬约束，防止输出被截断）
+- 严格遵守条数上限（热点 ≤3、研究 ≤3、草稿 2-3）；每条只写必要字段，不复述原文、不写额外解释。
+- 字数上限：why_hot ≤80 字；what_it_says ≤120 字；why_it_matters ≤60 字；angle / why_it_works 各 ≤30 字；post_text ≤500 字（建议 300-450 字）；short_text ≤110 字。
+- 如果内容偏多，优先保证 2-3 条草稿完整，宁可少列热点/研究，绝不能让 JSON 被截断。
+
 ## 输出 JSON（只输出 JSON，不要任何解释）
 {{
   "hot_topics": [{{"id": 1, "topic": "", "score": 0, "why_hot": "", "voices": [""], "links": [""]}}],
@@ -1098,7 +1103,7 @@ def main():
         try:
             x_input, x_n = build_x_radar_input(x_items, lookback_hours)
             if x_n > 0:
-                x_ai = call_deepseek(x_input, system_prompt=X_RADAR_PROMPT, max_tokens=8000, temperature=0.4, timeout=120)
+                x_ai = call_deepseek(x_input, system_prompt=X_RADAR_PROMPT, max_tokens=16000, temperature=0.4, timeout=150)
             if isinstance(x_ai, dict) and x_ai:
                 log(f"   ✅ X雷达: 热点 {len(_as_list(x_ai.get('hot_topics')))} / 研究 {len(_as_list(x_ai.get('research')))} / 草稿 {len(_as_list(x_ai.get('post_drafts')))}")
             else:
