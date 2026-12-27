@@ -1069,7 +1069,7 @@ X_RADAR_PROMPT = f"""你是「AI 创作者参谋部」的推特情报分析员�
   "research": [{{"id": 1, "title": "", "score": 0, "what_it_says": "", "why_it_matters": "", "evidence": "", "source": "", "link": ""}}],
   "post_drafts": [{{"id": 1, "format": "", "angle": "", "post_text": "", "short_text": "", "source_links": [""], "why_it_works": ""}}]
 }}
-某部分确实没有合格内容时输出空数组；但只要输入里有可用素材，post_drafts 必须输出 2-3 条。"""
+热点/研究确实没有合格内容时可以输出空数组；但 post_drafts 不允许为空——只要输入里有可用素材，必须输出 2-3 条（热点/研究不足 3 条时，直接从输入里的真实条目选材写草稿）。"""
 
 
 def build_ai_input(items: List[Dict]) -> str:
@@ -1200,7 +1200,9 @@ def call_deepseek(user_content: str, system_prompt: Optional[str] = None, max_to
                 content = choice["message"]["content"].strip()
                 if content.startswith("```"): content = content.split("\n", 1)[1] if "\n" in content else content; content = content[:-3].strip() if content.endswith("```") else content; content = content[4:].strip() if content.startswith("json") else content
                 result = json.loads(content)
-                log(f"   ✅ Tokens: {data.get('usage',{}).get('total_tokens','?')}")
+                usage = data.get("usage", {}) or {}
+                ctd = usage.get("completion_tokens_details") or {}
+                log(f"   ✅ Tokens: {usage.get('total_tokens','?')} (prompt {usage.get('prompt_tokens','?')} / completion {usage.get('completion_tokens','?')} / reasoning {ctd.get('reasoning_tokens','?')}) finish={choice.get('finish_reason')}")
                 return result
             elif resp.status_code == 429: time.sleep((attempt+1)*10); continue
             elif resp.status_code >= 500: time.sleep((attempt+1)*5); continue
@@ -1226,9 +1228,10 @@ def _as_str(v) -> str:
 
 
 def _as_list(v) -> List:
-    """LLM JSON 字段安全转列表（字符串不进循环逐字符渲染）。"""
+    """LLM JSON 字段安全转列表（字符串不进循环逐字符渲染；dict 包数组时回收 values）。"""
     if isinstance(v, list): return v
     if isinstance(v, str): return [v] if v.strip() else []
+    if isinstance(v, dict): return list(v.values())
     return []
 
 
@@ -1576,6 +1579,22 @@ def main():
             if x_n > 0:
                 x_ai = call_deepseek(x_input, system_prompt=X_RADAR_PROMPT, max_tokens=16000, temperature=0.4, timeout=150)
             if isinstance(x_ai, dict) and x_ai:
+                bad = {k: type(x_ai.get(k)).__name__ for k in ("hot_topics", "research", "post_drafts")
+                       if not isinstance(x_ai.get(k), list)}
+                if bad:
+                    log(f"   ⚠️ X雷达字段类型非数组: {bad} keys={list(x_ai.keys())[:8]}")
+                # 兜底：post_drafts 为空（不符合要求）→ 追加一次补草稿调用
+                if x_n > 0 and not _as_list(x_ai.get("post_drafts")):
+                    log("   ⚠️ X雷达 post_drafts 为空 → 追加一次补草稿调用")
+                    retry_sys = X_RADAR_PROMPT + (
+                        "\n\n## 追加要求\n上一次输出的 post_drafts 为空（不符合要求）。这次必须在保留热点/研究判断的同时，"
+                        "基于输入里的真实条目写出 2-3 条 post_drafts（含 post_text/short_text/source_links），不得为空、不得编造。"
+                    )
+                    x_retry = call_deepseek(x_input, system_prompt=retry_sys, max_tokens=16000, temperature=0.4, timeout=150)
+                    if isinstance(x_retry, dict):
+                        for k in ("hot_topics", "research", "post_drafts"):
+                            if len(_as_list(x_retry.get(k))) >= len(_as_list(x_ai.get(k))):
+                                x_ai[k] = x_retry.get(k)
                 log(f"   ✅ X雷达: 热点 {min(3, len(_as_list(x_ai.get('hot_topics'))))} / 研究 {min(3, len(_as_list(x_ai.get('research'))))} / 草稿 {min(3, len(_as_list(x_ai.get('post_drafts'))))}")
             else:
                 x_ai, x_status = None, "ai_failed"
