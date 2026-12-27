@@ -302,6 +302,7 @@ def fetch_twitter_via_api(twitter_sources: List[Dict], cookies_json: str, lookba
                 continue
 
             added = 0
+            latest_dt = None
             for tweet in tweets:
                 legacy = tweet.get("legacy", {})
                 # 跳过转推：转推壳的互动数为 0、正文被截断，只取原创与引用推文
@@ -317,6 +318,8 @@ def fetch_twitter_via_api(twitter_sources: List[Dict], cookies_json: str, lookba
                 except Exception:
                     continue
 
+                if latest_dt is None or tweet_time > latest_dt:
+                    latest_dt = tweet_time
                 if tweet_time < cutoff:
                     continue
 
@@ -345,7 +348,8 @@ def fetch_twitter_via_api(twitter_sources: List[Dict], cookies_json: str, lookba
                 })
                 added += 1
 
-            log(f"   🐦 @{handle} ✅ {added}条")
+            latest_str = ("（最新 " + latest_dt.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M") + "）") if latest_dt else ""
+            log(f"   🐦 @{handle} ✅ {added}条{latest_str}")
             ok_count += 1
             time.sleep(0.8)
 
