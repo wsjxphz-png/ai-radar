@@ -19,7 +19,8 @@ concurrency:
 jobs:
   daily-report:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 2026-12-28: 15→20 — 新增 X 雷达第二次 AI 调用 + 30 个 Twitter 源，留足余量
+    timeout-minutes: 20
 
     steps:
       - name: 检出代码
