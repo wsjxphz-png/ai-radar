@@ -423,16 +423,19 @@ def _unwrap_tweet(result) -> Optional[Dict]:
 
 
 def _search_timeline(session: requests.Session, query: str, count: int = 30) -> Tuple[Optional[List[Dict]], int]:
-    """调用 X SearchTimeline GraphQL。返回 (原始 tweet result 列表, HTTP 状态码)。"""
+    """调用 X SearchTimeline GraphQL（POST）。返回 (原始 tweet result 列表, HTTP 状态码)。
+    2026-12-28 实测：SearchTimeline 的 GET 不带 x-client-transaction-id 必返回 404；
+    POST 不需要该 header（社区结论），所以这里走 POST。"""
     global TWITTER_SEARCH_QUERY_ID
-    variables = json.dumps({
-        "rawQuery": query, "count": count, "querySource": "typed_query", "product": "Top",
-    }, separators=(",", ":"))
+    variables = {"rawQuery": query, "count": count, "querySource": "typed_query", "product": "Top"}
+    features = json.loads(TWITTER_SEARCH_FEATURES)
+    headers = {"Content-Type": "application/json", "Referer": "https://x.com/", "Origin": "https://x.com"}
     for attempt in range(2):
-        url = (f"{TWITTER_API_BASE}/{TWITTER_SEARCH_QUERY_ID}/SearchTimeline"
-               f"?variables={variables}&features={TWITTER_SEARCH_FEATURES}")
+        qid = TWITTER_SEARCH_QUERY_ID
+        url = f"{TWITTER_API_BASE}/{qid}/SearchTimeline"
         try:
-            resp = session.get(url, timeout=REQUEST_TIMEOUT)
+            resp = session.post(url, json={"variables": variables, "features": features, "queryId": qid},
+                                headers=headers, timeout=REQUEST_TIMEOUT)
         except Exception as e:
             log(f"   ⚠️ X搜索请求异常: {str(e)[:60]}")
             return None, 0
@@ -464,17 +467,19 @@ def _search_timeline(session: requests.Session, query: str, count: int = 30) -> 
                         if ntr:
                             tweets.append(ntr)
             return tweets, 200
-        if resp.status_code in (404, 422) and attempt == 0:
+        if resp.status_code in (400, 404, 422) and attempt == 0:
             # queryId 过期：从社区维护的 twitter-openapi placeholder.json 刷新一次
+            log(f"   ⚠️ X搜索 POST HTTP {resp.status_code}: {resp.text[:100]}")
             try:
                 r = requests.get(TWITTER_QUERY_ID_SOURCE, timeout=REQUEST_TIMEOUT)
-                qid = (((r.json().get("SearchTimeline") or {}).get("queryId")) or "")
-                if qid:
-                    TWITTER_SEARCH_QUERY_ID = qid
-                    log(f"   🔄 SearchTimeline queryId 刷新: {qid}")
+                new_qid = (((r.json().get("SearchTimeline") or {}).get("queryId")) or "")
+                if new_qid and new_qid != qid:
+                    TWITTER_SEARCH_QUERY_ID = new_qid
+                    log(f"   🔄 SearchTimeline queryId 刷新: {new_qid}")
                     continue
             except Exception as e:
                 log(f"   ⚠️ queryId 刷新失败: {str(e)[:60]}")
+        log(f"   ⚠️ X搜索 HTTP {resp.status_code}: {resp.text[:120]}")
         return None, resp.status_code
     return None, 0
 
@@ -813,7 +818,7 @@ X_RADAR_PROMPT = f"""你是「AI 创作者参谋部」的推特情报分析员�
 - 其他字段：id、format（热点解读/干货清单/观点）、angle（一句话选题角度）、source_links（引用的原帖链接数组）、why_it_works（一句话说明传播点）。
 
 ## 精简要求（硬约束，防止输出被截断）
-- 严格遵守条数上限（热点 ≤3、研究 ≤3、草稿 2-3）；每条只写必要字段，不复述原文、不写额外解释。
+- 严格遵守条数上限（热点 ≤3、研究 ≤3、post_drafts 必须 2-3 条且绝不超过 3 条）；每条只写必要字段，不复述原文、不写额外解释。
 - 字数上限：why_hot ≤80 字；what_it_says ≤120 字；why_it_matters ≤60 字；angle / why_it_works 各 ≤30 字；post_text ≤500 字（建议 300-450 字）；short_text ≤110 字。
 - 如果内容偏多，优先保证 2-3 条草稿完整，宁可少列热点/研究，绝不能让 JSON 被截断。
 
@@ -1286,7 +1291,7 @@ def main():
             if x_n > 0:
                 x_ai = call_deepseek(x_input, system_prompt=X_RADAR_PROMPT, max_tokens=16000, temperature=0.4, timeout=150)
             if isinstance(x_ai, dict) and x_ai:
-                log(f"   ✅ X雷达: 热点 {len(_as_list(x_ai.get('hot_topics')))} / 研究 {len(_as_list(x_ai.get('research')))} / 草稿 {len(_as_list(x_ai.get('post_drafts')))}")
+                log(f"   ✅ X雷达: 热点 {min(3, len(_as_list(x_ai.get('hot_topics'))))} / 研究 {min(3, len(_as_list(x_ai.get('research'))))} / 草稿 {min(3, len(_as_list(x_ai.get('post_drafts'))))}")
             else:
                 x_ai, x_status = None, "ai_failed"
         except Exception as e:
