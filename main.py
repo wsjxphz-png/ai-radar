@@ -382,6 +382,56 @@ def verify_url(url: str) -> str:
 HN_SEARCH_QUERIES = ["AI", "LLM", "AI agent", "Claude", "OpenAI"]
 GITHUB_SEARCH_QUERIES = ["AI", "LLM", "AI agent"]
 SEARCH_MAX_ITEMS = 8  # 每个搜索源最多进主报告的条数（控制主 AI 输入体积）
+HN_COMMENT_STORIES = 4      # 取热评的 HN 故事数（评论区挖掘）
+HN_COMMENT_PER_STORY = 2    # 每个故事取前几条评论
+HN_COMMENT_TIMEOUT = 8
+
+
+def _fetch_hn_comments(story_id: str, limit: int = 2) -> List[str]:
+    """HN Firebase API 取故事前几条评论（免 key）——高赞讨论里常有一手信息/踩坑。"""
+    out: List[str] = []
+    try:
+        r = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{story_id}.json", timeout=HN_COMMENT_TIMEOUT)
+        if r.status_code != 200:
+            return []
+        story = r.json() if isinstance(r.json(), dict) else {}
+        for kid in (story.get("kids") or [])[:limit]:
+            try:
+                cr = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{kid}.json", timeout=HN_COMMENT_TIMEOUT)
+                if cr.status_code != 200:
+                    continue
+                c = cr.json() if isinstance(cr.json(), dict) else {}
+                txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(c.get("text") or ""))).strip()
+                if len(txt) >= 40:
+                    out.append(f"@{c.get('by', '?')}: {txt[:200]}")
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def _attach_hn_comments(items: List[Dict]) -> None:
+    """给 HN 搜索热度前 N 条附上热评摘要（评论区挖掘）。"""
+    targets = items[:HN_COMMENT_STORIES]
+
+    def work(it: Dict):
+        sid = it.pop("_hn_id", None)
+        if not sid:
+            return
+        comments = _fetch_hn_comments(sid, HN_COMMENT_PER_STORY)
+        if comments:
+            note = "💬 HN 热评: " + " | ".join(comments)
+            # 放 description 最前面：build_ai_input 只截前 500 字
+            it["description"] = (note[:320] + " ‖ " + (it.get("description") or ""))[:1500]
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(work, targets))
+    except Exception:
+        pass
+    for it in items:
+        it.pop("_hn_id", None)
 
 
 def fetch_hn_search(lookback_hours: int = 24) -> List[Dict]:
@@ -427,11 +477,13 @@ def fetch_hn_search(lookback_hours: int = 24) -> List[Dict]:
                 "pub_date": dt.isoformat(),
                 "pub_date_display": dt.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M"),
                 "likes": h.get("points", 0) or 0, "retweets": 0, "bookmarks": 0,
+                "_hn_id": oid,
             })
         log(f"   HN搜索[{q}] → 累计 {len(results)}条")
         time.sleep(0.4)
     results.sort(key=lambda it: it.get("likes", 0), reverse=True)
     results = results[:SEARCH_MAX_ITEMS]
+    _attach_hn_comments(results)
     log(f"   HN搜索 → {len(results)}条（上限 {SEARCH_MAX_ITEMS}）")
     return results
 
@@ -537,10 +589,98 @@ TWITTER_SEARCH_FEATURES = json.dumps({
 }, separators=(',', ':'))
 
 
+# ── 搜索词自进化：X 雷达每天从结果里提炼新搜索词，次日自动加入搜索 ──
+LEARNED_QUERIES_FILE = "learned_queries.json"
+LEARNED_QUERIES_MAX = 8
+LEARNED_QUERIES_TTL_DAYS = 7
+LEARNED_QUERIES_PER_RUN = 4
+
+
+def _today_cst_str() -> str:
+    return datetime.now(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%Y-%m-%d")
+
+
+def load_learned_queries() -> List[str]:
+    """读取自进化搜索词（X 雷达写回；7 天过期，最多 8 条）。"""
+    try:
+        with open(LEARNED_QUERIES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    entries = data.get("queries") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return []
+    today = datetime.now(timezone(timedelta(hours=TIMEZONE_OFFSET))).date()
+    out: List[str] = []
+    for e in entries:
+        if isinstance(e, dict):
+            q = str(e.get("q") or "").strip()
+            day = str(e.get("last_seen") or e.get("added") or "")
+        else:
+            q, day = str(e).strip(), ""
+        if not q or len(q) > 60 or q in out:
+            continue
+        try:
+            if day and (today - datetime.strptime(day, "%Y-%m-%d").date()).days > LEARNED_QUERIES_TTL_DAYS:
+                continue
+        except Exception:
+            pass
+        out.append(q)
+    return out[:LEARNED_QUERIES_MAX]
+
+
+def persist_learned_queries(new_queries: List[str]) -> int:
+    """把模型提炼的新搜索词写回 learned_queries.json（去重/7天过期/上限8）。返回新增条数。"""
+    if not new_queries:
+        return 0
+    today = _today_cst_str()
+    cur: List[Dict] = []
+    try:
+        with open(LEARNED_QUERIES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("queries") if isinstance(data, dict) else data
+        if isinstance(entries, list):
+            for e in entries:
+                if isinstance(e, dict) and e.get("q"):
+                    cur.append({"q": str(e["q"]), "added": str(e.get("added") or today),
+                                "last_seen": str(e.get("last_seen") or e.get("added") or today)})
+                elif isinstance(e, str) and e.strip():
+                    cur.append({"q": e.strip(), "added": today, "last_seen": today})
+    except Exception:
+        pass
+    today_d = datetime.now(timezone(timedelta(hours=TIMEZONE_OFFSET))).date()
+    seen: Dict[str, Dict] = {}
+    for e in cur:
+        try:
+            if (today_d - datetime.strptime(e.get("last_seen") or e.get("added") or today, "%Y-%m-%d").date()).days > LEARNED_QUERIES_TTL_DAYS:
+                continue
+        except Exception:
+            pass
+        seen.setdefault(e["q"], e)
+    added = 0
+    for q in new_queries:
+        q = re.sub(r"\s+", " ", str(q)).strip().strip("\"'")
+        if not (2 <= len(q) <= 60):
+            continue
+        if q in seen:
+            seen[q]["last_seen"] = today
+        else:
+            seen[q] = {"q": q, "added": today, "last_seen": today}
+            added += 1
+    ordered = sorted(seen.values(), key=lambda e: e.get("last_seen") or e.get("added") or "", reverse=True)[:LEARNED_QUERIES_MAX]
+    try:
+        with open(LEARNED_QUERIES_FILE, "w", encoding="utf-8") as f:
+            json.dump({"updated": today, "queries": ordered}, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        log(f"⚠️ 自进化搜索词写入失败: {str(e)[:80]}")
+    return added
+
+
 def _build_search_queries(lookback_hours: int) -> List[Tuple[str, str]]:
-    """按 目标/研究/自由探索 三组构造 X 搜索词（中英各一组），since 由时间窗决定。"""
+    """按 目标/研究/自由探索 三组构造 X 搜索词（中英各一组），since 由时间窗决定；
+    再加「自进化」词（X 雷达前一天自己提炼的，最多 4 个，7 天过期）。"""
     since = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).strftime("%Y-%m-%d")
-    return [
+    queries = [
         ("热点·英", f'(AI OR LLM OR GPT OR Claude OR Gemini) lang:en since:{since} min_faves:200 -filter:retweets'),
         ("热点·中", f'(AI OR 人工智能 OR 大模型) lang:zh since:{since} min_faves:50 -filter:retweets'),
         ("研究·英", f'(AI OR LLM) (paper OR arxiv OR research OR benchmark) lang:en since:{since} min_faves:80 -filter:retweets'),
@@ -548,6 +688,9 @@ def _build_search_queries(lookback_hours: int) -> List[Tuple[str, str]]:
         ("创作·英", f'(AI OR ChatGPT OR Claude) (workflow OR tutorial OR prompt OR "how to") lang:en since:{since} min_faves:80 -filter:retweets'),
         ("创作·中", f'(AI OR ChatGPT OR Claude) (教程 OR 工作流 OR 提示词 OR 变现 OR 副业) lang:zh since:{since} min_faves:20 -filter:retweets'),
     ]
+    for q in load_learned_queries()[:LEARNED_QUERIES_PER_RUN]:
+        queries.append((f"自进化·{q[:14]}", f"{q} since:{since} min_faves:20 -filter:retweets"))
+    return queries
 
 
 # ============================================================
@@ -1141,8 +1284,14 @@ X_RADAR_PROMPT = f"""你是「AI 创作者参谋部」的推特情报分析员�
 - 不抄袭原帖措辞，用自己的角度重写；不要营销腔、标题党，emoji 最多 3 个；
 - 其他字段：id、format（热点解读/干货清单/观点）、angle（一句话选题角度）、source_links（引用的原帖链接数组）、why_it_works（一句话说明传播点）。
 
+## 第四部分：明日搜索词 next_queries（2-4 个）
+基于今天的输入，给出 2-4 个明天值得在 X 搜索的新关键词（中英文均可）：
+- 要具体可搜（例：「Claude Code skill」「AI video editing workflow」「AI 小红书 变现」），不要 AI / LLM / 热点 这种大词；
+- 针对今天没看够的缺口（新模型、新工具、新工作流、新争议）；
+- 不要和输入里已有的通用搜索主题重复。
+
 ## 精简要求（硬约束，防止输出被截断）
-- 严格遵守条数上限（热点 ≤3、研究 ≤3、post_drafts 必须 2-3 条且绝不超过 3 条）；每条只写必要字段，不复述原文、不写额外解释。
+- 严格遵守条数上限（热点 ≤3、研究 ≤3、post_drafts 必须 2-3 条且绝不超过 3 条、next_queries ≤4）；每条只写必要字段，不复述原文、不写额外解释。
 - 字数上限：why_hot ≤80 字；what_it_says ≤120 字；why_it_matters ≤60 字；angle / why_it_works 各 ≤30 字；post_text ≤500 字（建议 300-450 字）；short_text ≤110 字。
 - 如果内容偏多，优先保证 2-3 条草稿完整，宁可少列热点/研究，绝不能让 JSON 被截断。
 
@@ -1150,7 +1299,8 @@ X_RADAR_PROMPT = f"""你是「AI 创作者参谋部」的推特情报分析员�
 {{
   "hot_topics": [{{"id": 1, "topic": "", "score": 0, "why_hot": "", "voices": [""], "links": [""]}}],
   "research": [{{"id": 1, "title": "", "score": 0, "what_it_says": "", "why_it_matters": "", "evidence": "", "source": "", "link": ""}}],
-  "post_drafts": [{{"id": 1, "format": "", "angle": "", "post_text": "", "short_text": "", "source_links": [""], "why_it_works": ""}}]
+  "post_drafts": [{{"id": 1, "format": "", "angle": "", "post_text": "", "short_text": "", "source_links": [""], "why_it_works": ""}}],
+  "next_queries": ["", ""]
 }}
 热点/研究确实没有合格内容时可以输出空数组。post_drafts：只要输入里有可用素材，必须输出 2-3 条（尽量 3 条，至少 2 条；热点/研究不足时直接从输入里的真实条目选材）；素材确实不足时至少写 1 条，绝不为凑数编造。"""
 
@@ -1717,6 +1867,10 @@ def main():
                     x_ai, x_status = None, "ai_failed"
                 else:
                     log(f"   ✅ X雷达: 热点 {min(3, n_hot)} / 研究 {min(3, n_res)} / 草稿 {min(3, n_dr)}")
+                    nq = [str(x).strip() for x in _as_list(x_ai.get("next_queries")) if str(x).strip()]
+                    if nq:
+                        added_q = persist_learned_queries(nq[:4])
+                        log(f"   🧬 自进化搜索词: 新增 {added_q} 条 {nq[:4]}")
             else:
                 x_ai, x_status = None, "ai_failed"
         except Exception as e:

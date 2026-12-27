@@ -73,5 +73,7 @@ jobs:
           # push_marker.json 首次成功运行前不存在（2026-09-03 审查 F2：无容错时
           # 首个失败日 git add 报 fatal → 心跳静默失效一天）
           if [ -f push_marker.json ]; then git add push_marker.json; fi
+          # 自进化搜索词（X 雷达每天提炼的新搜索词，次日自动用于 X 搜索）
+          if [ -f learned_queries.json ]; then git add learned_queries.json; fi
           git diff --cached --quiet || git commit -m "chore: heartbeat $(date -u +%Y%m%d-%H%M)"
           git push
