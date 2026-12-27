@@ -199,6 +199,48 @@ TWITTER_FEATURES = json.dumps({
     "responsive_web_enhance_cards_enabled": False
 }, separators=(',', ':'))
 
+# X 搜索（SearchTimeline）：突破白名单账号，按关键词发现推特上的 AI 热点/研究
+# 机制参考 @Princeniumj 的文章：每天搜最近 24h 中英文新帖——一部分围绕目标，
+# 一部分自由探索；搜到后看原帖、只看到标题转述的记作线索。
+# queryId 取 twitter-cli 0.8.5 的 fallback；404/422 时从社区维护的 twitter-openapi 刷新一次
+TWITTER_SEARCH_QUERY_ID = "MJpyQGqgklrVl_0X9gNy3A"
+TWITTER_QUERY_ID_SOURCE = "https://raw.githubusercontent.com/fa0311/twitter-openapi/refs/heads/main/src/config/placeholder.json"
+TWITTER_SEARCH_FEATURES = json.dumps({
+    "responsive_web_graphql_exclude_directive_enabled": True,
+    "verified_phone_label_enabled": False,
+    "creator_subscriptions_tweet_preview_api_enabled": True,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+    "c9s_tweet_anatomy_moderator_badge_enabled": True,
+    "tweetypie_unmention_optimization_enabled": True,
+    "responsive_web_edit_tweet_api_enabled": True,
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+    "view_counts_everywhere_api_enabled": True,
+    "longform_notetweets_consumption_enabled": True,
+    "responsive_web_twitter_article_tweet_consumption_enabled": True,
+    "tweet_awards_web_tipping_enabled": False,
+    "longform_notetweets_rich_text_read_enabled": True,
+    "longform_notetweets_inline_media_enabled": True,
+    "rweb_video_timestamps_enabled": True,
+    "responsive_web_media_download_video_enabled": True,
+    "freedom_of_speech_not_reach_fetch_enabled": True,
+    "standardized_nudges_misinfo": True,
+    "responsive_web_enhance_cards_enabled": False,
+}, separators=(',', ':'))
+
+
+def _build_search_queries(lookback_hours: int) -> List[Tuple[str, str]]:
+    """按 目标/研究/自由探索 三组构造 X 搜索词（中英各一组），since 由时间窗决定。"""
+    since = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).strftime("%Y-%m-%d")
+    return [
+        ("热点·英", f'(AI OR LLM OR GPT OR Claude OR Gemini) lang:en since:{since} min_faves:200 -filter:retweets'),
+        ("热点·中", f'(AI OR 人工智能 OR 大模型) lang:zh since:{since} min_faves:50 -filter:retweets'),
+        ("研究·英", f'(AI OR LLM) (paper OR arxiv OR research OR benchmark) lang:en since:{since} min_faves:80 -filter:retweets'),
+        ("研究·中", f'(AI OR 大模型 OR 人工智能) (论文 OR 研究 OR 开源 OR 评测) lang:zh since:{since} min_faves:20 -filter:retweets'),
+        ("创作·英", f'(AI OR ChatGPT OR Claude) (workflow OR tutorial OR prompt OR "how to") lang:en since:{since} min_faves:80 -filter:retweets'),
+        ("创作·中", f'(AI OR ChatGPT OR Claude) (教程 OR 工作流 OR 提示词 OR 变现 OR 副业) lang:zh since:{since} min_faves:20 -filter:retweets'),
+    ]
+
 
 # ============================================================
 # Twitter/X 抓取（GraphQL API）
@@ -247,24 +289,21 @@ def _twitter_tweets(session: requests.Session, user_id: str, count: int = 30) ->
         return None
 
 
-def fetch_twitter_via_api(twitter_sources: List[Dict], cookies_json: str, lookback_hours: int = 24) -> List[Dict]:
-    """通过 Twitter GraphQL API 抓取用户最近推文（需要 auth_token + ct0 cookies）"""
+def _twitter_session(cookies_json: str) -> Optional[requests.Session]:
+    """从 TWITTER_COOKIES 构建 Twitter GraphQL session；无/坏 cookies 返回 None。"""
     if not cookies_json:
         log("⚠️ TWITTER_COOKIES 未设置，跳过 Twitter 抓取")
-        return []
-
+        return None
     try:
         cookies = json.loads(cookies_json)
     except Exception as e:
         log(f"⚠️ TWITTER_COOKIES JSON 解析失败: {e}")
-        return []
-
+        return None
     auth_token = cookies.get("auth_token", "")
     ct0 = cookies.get("ct0", "")
     if not auth_token or not ct0:
         log("⚠️ TWITTER_COOKIES 缺少 auth_token 或 ct0")
-        return []
-
+        return None
     session = requests.Session()
     session.cookies.set("auth_token", auth_token)
     session.cookies.set("ct0", ct0)
@@ -275,6 +314,13 @@ def fetch_twitter_via_api(twitter_sources: List[Dict], cookies_json: str, lookba
         "X-Twitter-Active-User": "yes",
         "X-Twitter-Auth-Type": "OAuth2Session",
     })
+    return session
+
+
+def fetch_twitter_via_api(twitter_sources: List[Dict], session: Optional[requests.Session], lookback_hours: int = 24) -> List[Dict]:
+    """通过 Twitter GraphQL API 抓取用户最近推文（session 来自 _twitter_session）"""
+    if session is None:
+        return []
 
     results = []
     cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
@@ -365,9 +411,136 @@ def fetch_twitter_via_api(twitter_sources: List[Dict], cookies_json: str, lookba
     return results
 
 
-# ============================================================
-# 第三步：预过滤
-# ============================================================
+def _unwrap_tweet(result) -> Optional[Dict]:
+    """解包 SearchTimeline 的 tweet result（Tweet / TweetWithVisibilityResults）。"""
+    if not isinstance(result, dict):
+        return None
+    if result.get("__typename") == "TweetWithVisibilityResults":
+        result = result.get("tweet") or {}
+    if result.get("__typename") == "Tweet" and isinstance(result.get("legacy"), dict):
+        return result
+    return None
+
+
+def _search_timeline(session: requests.Session, query: str, count: int = 30) -> Tuple[Optional[List[Dict]], int]:
+    """调用 X SearchTimeline GraphQL。返回 (原始 tweet result 列表, HTTP 状态码)。"""
+    global TWITTER_SEARCH_QUERY_ID
+    variables = json.dumps({
+        "rawQuery": query, "count": count, "querySource": "typed_query", "product": "Top",
+    }, separators=(",", ":"))
+    for attempt in range(2):
+        url = (f"{TWITTER_API_BASE}/{TWITTER_SEARCH_QUERY_ID}/SearchTimeline"
+               f"?variables={variables}&features={TWITTER_SEARCH_FEATURES}")
+        try:
+            resp = session.get(url, timeout=REQUEST_TIMEOUT)
+        except Exception as e:
+            log(f"   ⚠️ X搜索请求异常: {str(e)[:60]}")
+            return None, 0
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except Exception:
+                return None, 200
+            root = ((data.get("data") or {}).get("search_by_raw_query") or {})
+            instructions = (((root.get("search_timeline") or {}).get("timeline") or {}).get("instructions") or [])
+            tweets = []
+            for inst in instructions:
+                if not isinstance(inst, dict):
+                    continue
+                entries = inst.get("entries") or inst.get("moduleItems") or []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    content = entry.get("content") or {}
+                    if not isinstance(content, dict):
+                        continue
+                    tr = (((content.get("itemContent") or {}).get("tweet_results") or {}).get("result"))
+                    if tr:
+                        tweets.append(tr)
+                    for nested in (content.get("items") or []):
+                        if not isinstance(nested, dict):
+                            continue
+                        ntr = ((((nested.get("item") or {}).get("itemContent")) or {}).get("tweet_results") or {}).get("result")
+                        if ntr:
+                            tweets.append(ntr)
+            return tweets, 200
+        if resp.status_code in (404, 422) and attempt == 0:
+            # queryId 过期：从社区维护的 twitter-openapi placeholder.json 刷新一次
+            try:
+                r = requests.get(TWITTER_QUERY_ID_SOURCE, timeout=REQUEST_TIMEOUT)
+                qid = (((r.json().get("SearchTimeline") or {}).get("queryId")) or "")
+                if qid:
+                    TWITTER_SEARCH_QUERY_ID = qid
+                    log(f"   🔄 SearchTimeline queryId 刷新: {qid}")
+                    continue
+            except Exception as e:
+                log(f"   ⚠️ queryId 刷新失败: {str(e)[:60]}")
+        return None, resp.status_code
+    return None, 0
+
+
+def fetch_twitter_search(session: Optional[requests.Session], lookback_hours: int = 24) -> List[Dict]:
+    """X 关键词搜索发现：白名单账号之外的热点/研究/创作推文（中英文各一组）。"""
+    if session is None:
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    queries = _build_search_queries(lookback_hours)
+    results, seen_ids, ok = [], set(), 0
+    log(f"\n🔎 X 搜索发现 {len(queries)} 组关键词...")
+    for label, query in queries:
+        tweets, status = _search_timeline(session, query, 30)
+        if tweets is None:
+            log(f"   ⚠️ X搜索[{label}] 失败 HTTP {status}")
+            time.sleep(1.5)
+            continue
+        added = 0
+        for raw in tweets:
+            tw = _unwrap_tweet(raw)
+            if not tw or tw.get("promotedMetadata"):
+                continue
+            legacy = tw.get("legacy", {})
+            if legacy.get("retweeted_status_result") or (legacy.get("full_text", "") or "").startswith("RT @"):
+                continue
+            try:
+                tweet_time = datetime.strptime(legacy.get("created_at", ""), "%a %b %d %H:%M:%S %z %Y")
+            except Exception:
+                continue
+            if tweet_time < cutoff:
+                continue
+            tweet_id = tw.get("rest_id", "")
+            if not tweet_id or tweet_id in seen_ids:
+                continue
+            text = (legacy.get("full_text", "") or "").strip()
+            note = ((tw.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
+            if note.get("text"):
+                text = note["text"].strip()
+            if not text:
+                continue
+            user = (((tw.get("core") or {}).get("user_results") or {}).get("result") or {})
+            screen = ((user.get("core") or {}).get("screen_name")
+                      or (user.get("legacy") or {}).get("screen_name") or "").strip()
+            if not screen:
+                continue
+            seen_ids.add(tweet_id)
+            results.append({
+                "id": hashlib.md5(str(tweet_id).encode()).hexdigest()[:12],
+                "source_name": f"@{screen}", "platform": "twitter", "category": "ai-hot",
+                "title": text[:200], "description": text[:2000],
+                "url": f"https://x.com/{screen}/status/{tweet_id}",
+                "pub_date": tweet_time.isoformat(),
+                "pub_date_display": tweet_time.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M"),
+                "likes": legacy.get("favorite_count", 0) or 0,
+                "retweets": legacy.get("retweet_count", 0) or 0,
+                "replies": legacy.get("reply_count", 0) or 0,
+                "bookmarks": legacy.get("bookmark_count", 0) or 0,
+                "via_search": label,
+            })
+            added += 1
+        ok += 1
+        log(f"   🔎 X搜索[{label}] ✅ {added}条")
+        time.sleep(1.2)
+    log(f"   X搜索: {ok}/{len(queries)} 组成功 → {len(results)}条")
+    return results
 
 SPAM_KW = [r"\bsponsor(ed)?\b", r"\b#ad\b", r"\baffiliate\b", r"\bdiscount\s+code\b", r"\bpromo\s+code\b", r"\bshop\s+now\b", r"\bbuy\s+now\b", r"\bguaranteed\s+profit\b", r"限时优惠", r"免费领取", r"注册即送", r"优惠码", r"佣金", r"购买链接", r"报名我的课程", r"加入我的社群", r"扫码进群", r"日入过?万", r"月入百?万", r"躺赚", r"暴富"]
 SPAM_RE = [re.compile(kw, re.IGNORECASE) for kw in SPAM_KW]
@@ -1068,14 +1241,18 @@ def main():
 
     all_items = fetch_all(tasks)
 
-    # 抓取 Twitter
-    if twitter_sources:
-        twitter_items = fetch_twitter_via_api(
-            twitter_sources,
-            os.environ.get("TWITTER_COOKIES", ""),
-            lookback_hours,
-        )
-        all_items.extend(twitter_items)
+    # 抓取 Twitter：白名单账号时间线 + X 搜索发现（热点/研究/创作关键词，中英文各一组）
+    tw_session = _twitter_session(os.environ.get("TWITTER_COOKIES", ""))
+    if tw_session is not None:
+        if twitter_sources:
+            twitter_items = fetch_twitter_via_api(twitter_sources, tw_session, lookback_hours)
+            all_items.extend(twitter_items)
+        try:
+            search_items = fetch_twitter_search(tw_session, lookback_hours)
+        except Exception as e:
+            log(f"⚠️ X搜索发现异常（不影响其余流程）: {str(e)[:100]}")
+            search_items = []
+        all_items.extend(search_items)
 
     if not all_items: log("\n❌ 无内容"); sys.exit(1)
 
@@ -1116,7 +1293,8 @@ def main():
             log(f"⚠️ X雷达板块异常（主报告不受影响）: {str(e)[:120]}")
             x_ai, x_status = None, "ai_failed"
 
-    stats = {"filtered": len(filtered), "ok_sources": len(set(it["source_name"] for it in all_items)), "total_sources": len(tasks) + len(twitter_sources)}
+    configured_names = set(t["source_name"] for t in tasks) | set(f"@{tw.get('handle', '')}" for tw in twitter_sources)
+    stats = {"filtered": len(filtered), "ok_sources": len(set(it["source_name"] for it in all_items) & configured_names), "total_sources": len(tasks) + len(twitter_sources)}
 
     if ai_result is None:
         content_md = f"🤖 AI 创作者机会雷达 · {datetime.now().strftime('%Y.%m.%d')}\n\n⚠️ AI 分析暂不可用。今日抓取 {len(filtered)} 条内容。"
