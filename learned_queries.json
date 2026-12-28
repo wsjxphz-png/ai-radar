@@ -1,6 +1,21 @@
 {
- "updated": "2026-12-28",
+ "updated": "2026-12-29",
  "queries": [
+  {
+   "q": "Karpathy llm-wiki qmd",
+   "added": "2026-12-29",
+   "last_seen": "2026-12-29"
+  },
+  {
+   "q": "agent 自主验收 闭环",
+   "added": "2026-12-29",
+   "last_seen": "2026-12-29"
+  },
+  {
+   "q": "AI 学术造假 论文复核",
+   "added": "2026-12-29",
+   "last_seen": "2026-12-29"
+  },
   {
    "q": "agent 自主验收 skill 沉淀",
    "added": "2026-12-28",
@@ -23,11 +38,6 @@
   },
   {
    "q": "Google AI Studio agent deploy free",
-   "added": "2026-12-28",
-   "last_seen": "2026-12-28"
-  },
-  {
-   "q": "Claude Opus 5.6 3D builds product",
    "added": "2026-12-28",
    "last_seen": "2026-12-28"
   }
