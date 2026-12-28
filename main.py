@@ -414,6 +414,7 @@ def _fetch_hn_comments(story_id: str, limit: int = 2) -> List[str]:
 def _attach_hn_comments(items: List[Dict]) -> None:
     """给 HN 搜索热度前 N 条附上热评摘要（评论区挖掘）。"""
     targets = items[:HN_COMMENT_STORIES]
+    got = {"n": 0}
 
     def work(it: Dict):
         sid = it.pop("_hn_id", None)
@@ -424,6 +425,7 @@ def _attach_hn_comments(items: List[Dict]) -> None:
             note = "💬 HN 热评: " + " | ".join(comments)
             # 放 description 最前面：build_ai_input 只截前 500 字
             it["description"] = (note[:320] + " ‖ " + (it.get("description") or ""))[:1500]
+            got["n"] += 1
 
     try:
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -432,6 +434,11 @@ def _attach_hn_comments(items: List[Dict]) -> None:
         pass
     for it in items:
         it.pop("_hn_id", None)
+    if targets:
+        if got["n"]:
+            log(f"   💬 HN 热评: {got['n']}/{len(targets)} 条故事已附热评")
+        else:
+            log(f"   ⚠️ HN 热评: 0/{len(targets)} 条取到（firebase API 不可达或评论过短）")
 
 
 def fetch_hn_search(lookback_hours: int = 24) -> List[Dict]:
@@ -491,7 +498,10 @@ def fetch_hn_search(lookback_hours: int = 24) -> List[Dict]:
 def fetch_github_search(lookback_hours: int = 24) -> List[Dict]:
     """GitHub 搜索：时间窗内新创建、有热度的 AI 项目（新工具发现）。"""
     results, seen = [], set()
-    since = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).strftime("%Y-%m-%d")
+    # GitHub 的 created:>YYYY-MM-DD 按日粒度且严格大于：多减 1 天——
+    # 否则 UTC 零点后「今天」刚开始，查询窗口只剩几分钟 → 0 条（2026-12-28 00:07 实测 0）。
+    # 精确时间窗由 pre_filter 把关。
+    since = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours) - timedelta(days=1)).strftime("%Y-%m-%d")
     log("\n🔎 GitHub 搜索发现...")
     for q in GITHUB_SEARCH_QUERIES:
         query = f"{q} created:>{since} stars:>20"
@@ -593,7 +603,7 @@ TWITTER_SEARCH_FEATURES = json.dumps({
 LEARNED_QUERIES_FILE = "learned_queries.json"
 LEARNED_QUERIES_MAX = 8
 LEARNED_QUERIES_TTL_DAYS = 7
-LEARNED_QUERIES_PER_RUN = 4
+LEARNED_QUERIES_PER_RUN = 3
 
 
 def _today_cst_str() -> str:
@@ -660,7 +670,11 @@ def persist_learned_queries(new_queries: List[str]) -> int:
     added = 0
     for q in new_queries:
         q = re.sub(r"\s+", " ", str(q)).strip().strip("\"'")
-        if not (2 <= len(q) <= 60):
+        if not (3 <= len(q) <= 40):
+            continue
+        if "http" in q.lower() or q.startswith("#") or "今天" in q or "最新" in q:
+            continue
+        if q.isascii() and len(q.split()) > 6:
             continue
         if q in seen:
             seen[q]["last_seen"] = today
@@ -1284,14 +1298,15 @@ X_RADAR_PROMPT = f"""你是「AI 创作者参谋部」的推特情报分析员�
 - 不抄袭原帖措辞，用自己的角度重写；不要营销腔、标题党，emoji 最多 3 个；
 - 其他字段：id、format（热点解读/干货清单/观点）、angle（一句话选题角度）、source_links（引用的原帖链接数组）、why_it_works（一句话说明传播点）。
 
-## 第四部分：明日搜索词 next_queries（2-4 个）
-基于今天的输入，给出 2-4 个明天值得在 X 搜索的新关键词（中英文均可）：
-- 要具体可搜（例：「Claude Code skill」「AI video editing workflow」「AI 小红书 变现」），不要 AI / LLM / 热点 这种大词；
-- 针对今天没看够的缺口（新模型、新工具、新工作流、新争议）；
+## 第四部分：明日搜索词 next_queries（2-3 个）
+基于今天的输入，给出 2-3 个明天值得在 X 继续搜索的关键词（中英文均可）：
+- 写成「可复用的话题词」（2-5 个词、≤30 字），例：「Claude Code skill」「AI video editing workflow」「AI 小红书 变现」；
+- 对今天反复出现/还在发酵的主题做「跟进词」（如某新模型评测、某新工具用法、某类工作流），或补今天没看够的缺口；
+- 不要照抄单条新闻标题里的生僻专有名词或一次性事件；不要 AI / LLM / 热点 这种大词；不要带日期/今天/最新；
 - 不要和输入里已有的通用搜索主题重复。
 
 ## 精简要求（硬约束，防止输出被截断）
-- 严格遵守条数上限（热点 ≤3、研究 ≤3、post_drafts 必须 2-3 条且绝不超过 3 条、next_queries ≤4）；每条只写必要字段，不复述原文、不写额外解释。
+- 严格遵守条数上限（热点 ≤3、研究 ≤3、post_drafts 必须 2-3 条且绝不超过 3 条、next_queries ≤3）；每条只写必要字段，不复述原文、不写额外解释。
 - 字数上限：why_hot ≤80 字；what_it_says ≤120 字；why_it_matters ≤60 字；angle / why_it_works 各 ≤30 字；post_text ≤500 字（建议 300-450 字）；short_text ≤110 字。
 - 如果内容偏多，优先保证 2-3 条草稿完整，宁可少列热点/研究，绝不能让 JSON 被截断。
 
@@ -1869,8 +1884,8 @@ def main():
                     log(f"   ✅ X雷达: 热点 {min(3, n_hot)} / 研究 {min(3, n_res)} / 草稿 {min(3, n_dr)}")
                     nq = [str(x).strip() for x in _as_list(x_ai.get("next_queries")) if str(x).strip()]
                     if nq:
-                        added_q = persist_learned_queries(nq[:4])
-                        log(f"   🧬 自进化搜索词: 新增 {added_q} 条 {nq[:4]}")
+                        added_q = persist_learned_queries(nq[:3])
+                        log(f"   🧬 自进化搜索词: 新增 {added_q} 条 {nq[:3]}")
             else:
                 x_ai, x_status = None, "ai_failed"
         except Exception as e:
