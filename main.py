@@ -545,6 +545,129 @@ def fetch_github_search(lookback_hours: int = 24) -> List[Dict]:
     return results
 
 
+# ── 其他挖掘方法：GitHub Trending 日榜 + HN Show HN 新品 ──
+
+GITHUB_TRENDING_URL = "https://github.com/trending?since=daily"
+GITHUB_TRENDING_MAX = 6
+_AI_TREND_RE = re.compile(
+    r"\b(ai|llms?|gpt[\w-]*|claude|gemini|agents?|agentic|rag|mcp|neural|transformer|"
+    r"diffusion|embedding|machine learning|deep learning|chatbot|copilot|openai|deepseek|"
+    r"qwen|mistral|llama)\b",
+    re.I,
+)
+
+HN_SHOW_QUERIES = ["AI", "LLM", "GPT", "agent", "Claude"]
+HN_SHOW_MIN_POINTS = 3
+HN_SHOW_MAX = 4
+
+
+def fetch_github_trending() -> List[Dict]:
+    """GitHub Trending 日榜（榜单/趋势挖掘）：抓当日涨星最快且与 AI 相关的项目。"""
+    results: List[Dict] = []
+    log("\n🔥 GitHub Trending 日榜...")
+    try:
+        resp = requests.get(
+            GITHUB_TRENDING_URL,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            log(f"   ⚠️ GitHub Trending HTTP {resp.status_code}")
+            return []
+        html_text = resp.text
+    except Exception as e:
+        log(f"   ⚠️ GitHub Trending 异常: {str(e)[:60]}")
+        return []
+    arts = re.findall(r'<article class="Box-row">(.*?)</article>', html_text, re.S)
+    now = datetime.now(timezone.utc)
+    for a in arts:
+        if len(results) >= GITHUB_TRENDING_MAX:
+            break
+        try:
+            h2 = re.search(r"<h2[^>]*>(.*?)</h2>", a, re.S)
+            if not h2:
+                continue
+            mm = re.findall(r'href="/([^"/\s]+)/([^"/\s?#]+)"', h2.group(1))
+            if not mm:
+                continue
+            owner, repo = mm[0]
+            ps = re.findall(r"<p[^>]*>(.*?)</p>", a, re.S)
+            desc_full = unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", ps[0])).strip()) if ps else ""
+            desc = re.sub(r"^Star\s+\S+\s*/\s*\S+\s*", "", desc_full).strip()
+            if not _AI_TREND_RE.search(f"{owner} {repo} {desc}"):
+                continue
+            today_m = re.search(r"([\d,]+)\s*stars today", a)
+            stars_today = int(today_m.group(1).replace(",", "")) if today_m else 0
+            lang_m = re.search(r'itemprop="programmingLanguage">([^<]+)<', a)
+            lang = lang_m.group(1).strip() if lang_m else "?"
+            results.append({
+                "id": hashlib.md5(repo.encode()).hexdigest()[:12],
+                "source_name": "GitHub Trending", "platform": "github_trending", "category": "ai-startup",
+                "title": f"{owner}/{repo}（今日 +{stars_today}★）"[:200],
+                "description": f"{desc} | 语言: {lang} | 今日 +{stars_today}★"[:1000],
+                "url": f"https://github.com/{owner}/{repo}",
+                "pub_date": now.isoformat(),
+                "pub_date_display": now.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M"),
+                "likes": stars_today, "retweets": 0, "bookmarks": 0,
+            })
+        except Exception:
+            continue
+    log(f"   GitHub Trending → {len(results)}条（AI 相关）")
+    return results
+
+
+def fetch_hn_show(lookback_hours: int = 24) -> List[Dict]:
+    """HN Show HN 挖掘：时间窗内刚发布的 AI 小工具/新产品（points>3）。"""
+    results, seen = [], set()
+    log("\n🔎 HN Show HN 挖掘...")
+    cutoff_ts = int((datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).timestamp())
+    for q in HN_SHOW_QUERIES:
+        url = ("https://hn.algolia.com/api/v1/search_by_date"
+               f"?query={quote(q)}&tags=show_hn&hitsPerPage=20"
+               f"&numericFilters=created_at_i%3E{cutoff_ts},points%3E{HN_SHOW_MIN_POINTS}")
+        try:
+            resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+            if resp.status_code != 200:
+                log(f"   ⚠️ HN Show[{q}] HTTP {resp.status_code}")
+                continue
+            hits = resp.json().get("hits") or []
+        except Exception as e:
+            log(f"   ⚠️ HN Show[{q}] 异常: {str(e)[:60]}")
+            continue
+        for h in hits:
+            oid = str(h.get("objectID") or "")
+            if not oid or oid in seen:
+                continue
+            title = (h.get("title") or "").strip()
+            if not title:
+                continue
+            link = (h.get("url") or f"https://news.ycombinator.com/item?id={oid}").strip()
+            seen.add(oid)
+            seen.add(link)
+            try:
+                dt = datetime.fromtimestamp(h.get("created_at_i") or 0, tz=timezone.utc)
+            except Exception:
+                continue
+            desc = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(h.get("story_text") or title))).strip()
+            if not _AI_TREND_RE.search(f"{title} {desc}"):
+                continue  # Algolia 模糊匹配会带出非 AI 帖，客户端再卡一道
+            results.append({
+                "id": hashlib.md5(("show:" + oid).encode()).hexdigest()[:12],
+                "source_name": "HN Show HN", "platform": "hn_show", "category": "ai-startup",
+                "title": f"{title}（Show HN · {h.get('points', 0)}分/{h.get('num_comments', 0)}评论）"[:200],
+                "description": desc[:1000],
+                "url": link,
+                "pub_date": dt.isoformat(),
+                "pub_date_display": dt.astimezone(timezone(timedelta(hours=TIMEZONE_OFFSET))).strftime("%m-%d %H:%M"),
+                "likes": h.get("points", 0) or 0, "retweets": 0, "bookmarks": 0,
+            })
+        time.sleep(0.3)
+    results.sort(key=lambda it: it.get("likes", 0), reverse=True)
+    results = results[:HN_SHOW_MAX]
+    log(f"   HN Show HN → {len(results)}条")
+    return results
+
+
 # Twitter/X GraphQL API 配置
 TWITTER_BEARER = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 TWITTER_USER_BY_SCREEN_NAME = "IGgvgiOx4QZndDHuD3x9TQ"
@@ -1817,10 +1940,14 @@ def main():
 
     all_items = fetch_all(tasks)
 
-    # 搜索型源：关键词主动挖掘（HN / GitHub），与白名单订阅互补
-    for _fn, _name in ((fetch_hn_search, "HN搜索"), (fetch_github_search, "GitHub搜索")):
+    # 搜索型源 + 榜单/新品挖掘（与白名单订阅互补）
+    for _fn, _name in ((fetch_hn_search, "HN搜索"), (fetch_github_search, "GitHub搜索"),
+                       (fetch_hn_show, "HN Show HN"), (fetch_github_trending, "GitHub Trending")):
         try:
-            all_items.extend(_fn(lookback_hours))
+            if _name == "GitHub Trending":
+                all_items.extend(_fn())
+            else:
+                all_items.extend(_fn(lookback_hours))
         except Exception as e:
             log(f"⚠️ {_name}异常（不影响其余流程）: {str(e)[:100]}")
 
