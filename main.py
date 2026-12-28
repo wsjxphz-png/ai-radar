@@ -1509,6 +1509,22 @@ def _x_items(x_ai: Dict, key: str) -> List[Dict]:
     return []
 
 
+def _merge_x_retry(x_ai: Dict, x_retry: Optional[Dict]) -> None:
+    """首轮缺失的段落用「补调」结果补齐（已有的不覆盖，防止两代内容混用）。
+    模型偶尔只返回部分 key（如只有 hot_topics，research/post_drafts 缺失）。"""
+    if not isinstance(x_ai, dict) or not isinstance(x_retry, dict):
+        return
+    for k in ("hot_topics", "research", "post_drafts"):
+        if not _x_items(x_ai, k):
+            alt = _x_items(x_retry, k)
+            if alt:
+                x_ai[k] = alt
+    if not _as_list(x_ai.get("next_queries")):
+        alt_q = [str(x).strip() for x in _as_list(x_retry.get("next_queries")) if str(x).strip()]
+        if alt_q:
+            x_ai["next_queries"] = alt_q
+
+
 def _md_link(url: str, text: str = "原帖") -> str:
     """飞书卡片 markdown 链接：必须 [文字](https://...) 形式，裸 URL 不可点。"""
     u = _as_str(url).strip()
@@ -1865,17 +1881,22 @@ def main():
                     else:
                         log("   ⚠️ X雷达 post_drafts 为空 → 追加一次补草稿调用")
                         retry_sys = X_RADAR_PROMPT + (
-                            "\n\n## 追加要求\n上一次输出的 post_drafts 为空（不符合要求）。这次必须基于输入里的真实条目"
-                            "写出 2-3 条 post_drafts（含 post_text/short_text/source_links），不得为空、不得编造。"
+                            "\n\n## 追加要求\n上一次输出缺少 post_drafts（不符合要求）。请输出**完整** JSON——"
+                            "hot_topics / research / post_drafts / next_queries 四个字段都要有；"
+                            "post_drafts 必须基于输入里的真实条目写 2-3 条（含 post_text/short_text/source_links），不得为空、不得编造。"
                         )
                         x_retry = call_deepseek(x_input, system_prompt=retry_sys, max_tokens=16000,
                                                 temperature=0.4, timeout=90, retries=0)
-                        alt = _x_items(x_retry, "post_drafts") if isinstance(x_retry, dict) else []
-                        if alt:
-                            x_ai["post_drafts"] = alt
-                            log(f"   ✅ 补调草稿成功: {len(alt)} 条")
+                        if isinstance(x_retry, dict):
+                            log(f"   ↪️ 补调返回: 热点{len(_x_items(x_retry, 'hot_topics'))}/研究{len(_x_items(x_retry, 'research'))}/草稿{len(_x_items(x_retry, 'post_drafts'))}")
+                            _merge_x_retry(x_ai, x_retry)
+                            alt = _x_items(x_ai, "post_drafts")
+                            if alt:
+                                log(f"   ✅ 补调后草稿: {len(alt)} 条")
+                            else:
+                                log("   ⚠️ 补调草稿仍为空/失败")
                         else:
-                            log("   ⚠️ 补调草稿仍为空/失败")
+                            log("   ⚠️ 补调草稿调用失败")
                 n_hot, n_res, n_dr = (len(_x_items(x_ai, k)) for k in ("hot_topics", "research", "post_drafts"))
                 if n_hot == 0 and n_res == 0 and n_dr == 0:
                     log(f"   ⚠️ X雷达返回无可解析内容 keys={list(x_ai.keys())[:8]} → 按失败处理")
