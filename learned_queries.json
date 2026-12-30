@@ -1,6 +1,21 @@
 {
- "updated": "2026-12-29",
+ "updated": "2026-12-30",
  "queries": [
+  {
+   "q": "AI agent 协作 工作流",
+   "added": "2026-12-30",
+   "last_seen": "2026-12-30"
+  },
+  {
+   "q": "heuristic learning 代码进化",
+   "added": "2026-12-30",
+   "last_seen": "2026-12-30"
+  },
+  {
+   "q": "AI 论文 打假 工具",
+   "added": "2026-12-30",
+   "last_seen": "2026-12-30"
+  },
   {
    "q": "Karpathy llm-wiki qmd",
    "added": "2026-12-29",
@@ -23,21 +38,6 @@
   },
   {
    "q": "Google AI Studio deploy free",
-   "added": "2026-12-28",
-   "last_seen": "2026-12-28"
-  },
-  {
-   "q": "AI academic fraud 740 papers",
-   "added": "2026-12-28",
-   "last_seen": "2026-12-28"
-  },
-  {
-   "q": "AI academic fraud Nature follow-up",
-   "added": "2026-12-28",
-   "last_seen": "2026-12-28"
-  },
-  {
-   "q": "Google AI Studio agent deploy free",
    "added": "2026-12-28",
    "last_seen": "2026-12-28"
   }
