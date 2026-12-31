@@ -1,6 +1,21 @@
 {
- "updated": "2026-12-30",
+ "updated": "2026-12-31",
  "queries": [
+  {
+   "q": "GPT-6.3 Astra 上手体验",
+   "added": "2026-12-31",
+   "last_seen": "2026-12-31"
+  },
+  {
+   "q": "AI 打假 论文 进展",
+   "added": "2026-12-31",
+   "last_seen": "2026-12-31"
+  },
+  {
+   "q": "VoiceDive 语音操控 Mac",
+   "added": "2026-12-31",
+   "last_seen": "2026-12-31"
+  },
   {
    "q": "AI agent 协作 工作流",
    "added": "2026-12-30",
@@ -25,21 +40,6 @@
    "q": "agent 自主验收 闭环",
    "added": "2026-12-29",
    "last_seen": "2026-12-29"
-  },
-  {
-   "q": "AI 学术造假 论文复核",
-   "added": "2026-12-29",
-   "last_seen": "2026-12-29"
-  },
-  {
-   "q": "agent 自主验收 skill 沉淀",
-   "added": "2026-12-28",
-   "last_seen": "2026-12-28"
-  },
-  {
-   "q": "Google AI Studio deploy free",
-   "added": "2026-12-28",
-   "last_seen": "2026-12-28"
   }
  ]
 }
